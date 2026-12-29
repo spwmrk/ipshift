@@ -1,0 +1,13 @@
+/target
+/dist
+*.pdb
+*.log
+*.db
+*.db-wal
+*.db-shm
+settings.json
+settings.json.bad
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

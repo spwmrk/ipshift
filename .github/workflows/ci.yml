@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check headless library build
+        run: cargo check --no-default-features
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package artifact and SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\IPShift.exe dist\IPShift.exe -Force
+          $hash = (Get-FileHash dist\IPShift.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  IPShift.exe" | Out-File -Encoding ascii -NoNewline dist\SHA256SUMS.txt
+          Write-Host "SHA256: $hash"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPShift-windows-x86_64
+          path: |
+            dist/IPShift.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
