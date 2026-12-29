@@ -44,7 +44,6 @@ fn defaults() -> Map<String, Value> {
     map
 }
 
-/// Settings with decrypted secrets, for use inside the program only.
 pub struct Settings(Map<String, Value>);
 
 impl Settings {
@@ -52,24 +51,8 @@ impl Settings {
         self.0.get(key).and_then(Value::as_str).unwrap_or("")
     }
 
-    pub fn flag(&self, key: &str) -> bool {
-        self.0.get(key).and_then(Value::as_bool).unwrap_or(false)
-    }
-
-    pub fn language(&self) -> &str {
-        self.get(keys::LANGUAGE)
-    }
-
-    pub fn theme(&self) -> &str {
-        self.get(keys::THEME)
-    }
-
     pub fn hotkey(&self) -> &str {
         self.get(keys::HOTKEY)
-    }
-
-    pub fn autostart(&self) -> bool {
-        self.flag(keys::AUTOSTART)
     }
 
     pub fn reconnect_mode(&self) -> &str {
@@ -88,23 +71,7 @@ impl Settings {
         self.get(keys::ROUTER_PASS)
     }
 
-    pub fn fallback_url(&self) -> &str {
-        self.get(keys::FALLBACK_URL)
-    }
-
-    pub fn fallback_method(&self) -> &str {
-        self.get(keys::FALLBACK_METHOD)
-    }
-
-    pub fn fallback_user(&self) -> &str {
-        self.get(keys::FALLBACK_USER)
-    }
-
-    pub fn fallback_pass(&self) -> &str {
-        self.get(keys::FALLBACK_PASS)
-    }
-
-    /// What the UI may see: secrets are replaced by "<key>_set".
+    /// UI-safe view: secrets are replaced with `<key>_set`.
     pub fn public(&self) -> Map<String, Value> {
         let known = defaults();
         let mut map: Map<_, _> =
@@ -185,7 +152,6 @@ impl Storage {
         Ok(Self { settings_path: dir.join("settings.json"), file: Mutex::new(()), db: Mutex::new(db) })
     }
 
-    /// The file as stored (secrets still encrypted) on top of the defaults.
     fn read_raw(&self) -> Result<Map<String, Value>, String> {
         let mut map = defaults();
         match fs::read(&self.settings_path) {

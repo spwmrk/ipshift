@@ -87,7 +87,6 @@ impl Service {
     }
 }
 
-/// Find WAN connection services on the local network.
 pub fn discover(wait: Duration) -> Vec<Service> {
     search(wait)
         .unwrap_or_default()
@@ -133,7 +132,6 @@ pub enum Failure {
     Refused(String),
 }
 
-/// ForceTermination and RequestConnection. (The HG8045X6-12 answers HTTP 200 to this but ignores it.)
 pub fn reconnect(on_status: &dyn Fn(&str, &str)) -> Result<Service, Failure> {
     on_status("discovering", "กำลังค้นหาเราเตอร์ผ่าน UPnP-IGD...");
     let Some(service) = discover(Duration::from_millis(2500)).into_iter().next() else {

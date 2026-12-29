@@ -14,18 +14,14 @@ pub use platform::{hotkey, logger as log, storage, windows as win};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Lock a mutex even if another thread panicked while it held the lock.
 pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Where settings, history and log live: the same folder as the Python version.
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("CleanChangeIP")
 }
 
-/// IEEE CRC-32 (zlib polynomial `0xEDB8_8320`) using compile-time slicing-by-4 tables.
-/// `crc` continues an earlier checksum.
 pub const CRC32_TABLES: [[u32; 256]; 4] = {
     let mut tables = [[0u32; 256]; 4];
     let mut i = 0;
@@ -52,7 +48,6 @@ pub const CRC32_TABLES: [[u32; 256]; 4] = {
     tables
 };
 
-/// Feed 4 bytes in little-endian order into a raw (inverted) CRC-32 state.
 #[inline(always)]
 pub(crate) const fn crc32_step4(crc: u32, chunk: [u8; 4]) -> u32 {
     let w = crc ^ u32::from_le_bytes(chunk);
@@ -62,7 +57,6 @@ pub(crate) const fn crc32_step4(crc: u32, chunk: [u8; 4]) -> u32 {
         ^ CRC32_TABLES[0][(w >> 24) as usize]
 }
 
-/// CRC-32 as in zlib; `crc` continues an earlier checksum.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     let mut state = !crc;
     let (chunks, tail) = data.as_chunks::<4>();

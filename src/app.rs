@@ -4,7 +4,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,10 +18,12 @@ use crate::storage::{Entry, HistoryRow, Settings, Storage, keys};
 use crate::trace::{self, Trace};
 use crate::{lock, log, upnp, warp, win, zte};
 
-/// How often a reconnect is tried while the ISP keeps giving the same public IP.
 const MAX_ROUNDS: u32 = 3;
-/// Maximum time `shutdown()` waits for an active recovery flow before giving up without logging out mid-recovery.
 const SHUTDOWN_RECOVERY_TIMEOUT: Duration = Duration::from_secs(480);
+// Sessions ending sooner were likely taken over by a browser; avoid fighting it.
+const NATURAL_SESSION_AGE: Duration = Duration::from_secs(240);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const MAX_PROBES_IN_FLIGHT: usize = 4;
 
 const FLAG_RUNNING: u8 = 1 << 0;
 const FLAG_CLOSING: u8 = 1 << 1;
@@ -127,7 +129,6 @@ impl AppEvent {
     }
 }
 
-/// Non-blocking snapshot for initial native GUI rendering (no network probes or subprocesses).
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub router: RouterStatus,
@@ -141,7 +142,6 @@ pub struct AppSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub poll: Duration,
-    /// The router must drop off the LAN within this time after a reboot command.
     pub reboot_down: Duration,
     pub reboot_up: Duration,
     pub wan_up: Duration,
@@ -151,7 +151,7 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            poll: Duration::from_millis(500),
+            poll: Duration::from_millis(250),
             reboot_down: Duration::from_secs(60),
             reboot_up: Duration::from_secs(300),
             wan_up: Duration::from_secs(40),
@@ -160,18 +160,15 @@ impl Default for Timing {
     }
 }
 
-/// Receives typed events for the UI.
 type Emit = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
-/// Everything the program takes from outside, so tests can replace it.
 pub struct Env {
     pub data_dir: PathBuf,
     pub emit: Emit,
-    pub probe: Box<dyn Fn(Duration) -> Trace + Send + Sync>,
+    pub probe: Arc<dyn Fn(Duration) -> Trace + Send + Sync>,
     pub reachable: Box<dyn Fn(&str) -> bool + Send + Sync>,
     pub timing: Timing,
     pub pace: huawei::Pace,
-    /// Register the system-wide hotkey.
     pub hotkey: bool,
 }
 
@@ -187,7 +184,7 @@ impl Env {
         Self {
             data_dir,
             emit: Arc::new(emit),
-            probe: Box::new(trace::check),
+            probe: Arc::new(trace::check),
             reachable: Box::new(router_reachable),
             timing: Timing::default(),
             pace: huawei::Pace::default(),
@@ -212,8 +209,8 @@ enum Stop {
 struct Done {
     trace: Trace,
     rounds: u32,
-    /// Whether the WAN really went down in between; `None` when the method cannot tell.
     redialled: Option<bool>,
+    pending_wan_check: bool,
 }
 
 struct RunGuard<'a>(&'a App);
@@ -248,6 +245,9 @@ impl App {
                 move || {
                     if let Some(app) = weak.upgrade() {
                         app.publish_router();
+                        if app.huawei.session_age().is_some_and(|age| age >= NATURAL_SESSION_AGE) {
+                            app.prelogin("session expired");
+                        }
                     }
                 }
             };
@@ -275,10 +275,35 @@ impl App {
             let _ = app.hotkeys.set(hotkeys);
         }
         log!("started, version {}", env!("CARGO_PKG_VERSION"));
+        app.prelogin("startup");
         Ok(app)
     }
 
-    fn is_changing(&self) -> bool {
+    fn prelogin(self: &Arc<Self>, why: &'static str) {
+        let settings = self.storage.settings();
+        if !settings.reconnect_mode().starts_with("huawei")
+            || settings.router_user().is_empty()
+            || settings.router_pass().is_empty()
+            || self.huawei.auto_blocked()
+        {
+            return;
+        }
+        let app = self.clone();
+        thread::spawn(move || {
+            let host = Self::host(&settings);
+            if app.is_changing() || app.is_closing() || app.huawei.status_typed(&host).logged_in {
+                return;
+            }
+            let started = Instant::now();
+            match app.huawei.auto_login(&host, settings.router_user(), settings.router_pass()) {
+                Ok(()) => log!("prelogin ({why}): ready in {:.1}s", started.elapsed().as_secs_f32()),
+                Err(err) => log!("prelogin ({why}): failed in {:.1}s: {err}", started.elapsed().as_secs_f32()),
+            }
+            app.publish_router();
+        });
+    }
+
+    pub fn is_changing(&self) -> bool {
         self.run_state.load(SeqCst) & FLAG_RUNNING != 0
     }
 
@@ -310,8 +335,6 @@ impl App {
         self.huawei.stop();
         log!("closed");
     }
-
-    // ------------------------------------------------------------ router
 
     fn session(&self, method: &str) -> &dyn RouterSession {
         if method.starts_with("huawei") { &*self.huawei } else { &*self.zte }
@@ -395,8 +418,6 @@ impl App {
         json!({ "ok": true, "zte": self.publish_router() })
     }
 
-    // ------------------------------------------------------------ state and settings
-
     pub fn check_ip(&self) -> Value {
         let trace = (self.env.probe)(Duration::from_secs(5));
         if trace.ok() {
@@ -417,7 +438,6 @@ impl App {
     }
 
     pub fn state(&self) -> Value {
-        // The IP check and warp-cli are both slow, so let them wait at the same time.
         let (ip, warp) = thread::scope(|s| {
             let warp = s.spawn(warp::status);
             (self.check_ip(), warp.join().unwrap_or(Value::Null))
@@ -513,9 +533,6 @@ impl App {
         status
     }
 
-    // ------------------------------------------------------------ change IP
-
-    /// Start in the background with the given method, or the configured one.
     pub fn change_ip(self: &Arc<Self>, method: &str) -> Value {
         let settings = self.storage.settings();
         let method = if method.is_empty() { settings.reconnect_mode() } else { method }.to_owned();
@@ -552,7 +569,7 @@ impl App {
         let started = Instant::now();
         log!("change IP with {method}");
         self.progress(Phase::Starting, "กำลังเริ่มเปลี่ยน IP...");
-        let before = (self.env.probe)(Duration::from_millis(2500));
+        let before = (self.env.probe)(PROBE_TIMEOUT);
         let old_ip = if before.ok() { before.ip } else { lock(&self.last_ip).clone() };
 
         let result = catch_unwind(AssertUnwindSafe(|| self.reconnect(method, settings, &old_ip)))
@@ -560,7 +577,13 @@ impl App {
 
         let elapsed = started.elapsed().as_secs_f64();
         match result {
-            Ok(done) => self.finish(method, &old_ip, &done, elapsed),
+            Ok(done) => {
+                self.finish(method, &old_ip, &done, elapsed);
+                if done.pending_wan_check {
+                    // Run inside RunGuard so shutdown waits and concurrent runs stay blocked.
+                    self.ensure_wan_control_up();
+                }
+            }
             Err(Stop::NeedLogin(why)) => self.emit_progress(ProgressEvent {
                 phase: Phase::NeedLogin,
                 message: why,
@@ -615,7 +638,6 @@ impl App {
             Err(err) => log!("history: {err}"),
         }
 
-        // null when the earlier IP is unknown, because then nobody can tell.
         let changed = (!old_ip.is_empty()).then(|| trace.ip != old_ip);
         let rounds = if done.rounds > 1 { format!(" (ลอง {} รอบ)", done.rounds) } else { String::new() };
         let message = match (changed, done.redialled) {
@@ -646,7 +668,7 @@ impl App {
                 self.ask_huawei(settings, &host, Mode::Reboot)?;
                 self.progress(Phase::WaitingIp, "รอเราเตอร์รีบูต...");
                 let trace = self.wait_after_reboot(&host, old_ip)?.ok_or_else(no_internet)?;
-                return Ok(Done { trace, rounds: 1, redialled: Some(true) });
+                return Ok(Done { trace, rounds: 1, redialled: Some(true), pending_wan_check: false });
             }
             "zte_wan" | "zte_reboot" => {
                 let mode = if method == "zte_wan" { Mode::Wan } else { Mode::Reboot };
@@ -679,10 +701,9 @@ impl App {
         self.progress(Phase::WaitingIp, "รอเราเตอร์ตัดและเชื่อมต่อรับ Public IP ใหม่...");
         thread::sleep(Duration::from_secs(wait.0));
         let trace = self.wait_online(old_ip, Duration::from_secs(wait.1), 8, false).ok_or_else(no_internet)?;
-        Ok(Done { trace, rounds: 1, redialled: None })
+        Ok(Done { trace, rounds: 1, redialled: None, pending_wan_check: false })
     }
 
-    /// Send a command to the Huawei router, logging in with the saved account first when that is needed.
     fn ask_huawei(&self, settings: &Settings, host: &str, mode: Mode) -> Result<Option<WanReport>, Stop> {
         let on_status = |phase: &str, message: &str| self.progress(Phase::from_legacy(phase), message);
         let mut reply = self.huawei.reconnect(host, mode, &on_status);
@@ -690,7 +711,6 @@ impl App {
             self.progress(Phase::Requesting, "กำลังอ่าน Validate Code และล็อกอินให้อัตโนมัติ...");
             reply = match self.huawei.auto_login(host, settings.router_user(), settings.router_pass()) {
                 Ok(()) => {
-                    // Publish immediately so the UI session pill turns ready before WAN disconnect finishes.
                     self.publish_router();
                     self.huawei.reconnect(host, mode, &on_status)
                 }
@@ -701,7 +721,6 @@ impl App {
         accepted(reply)
     }
 
-    /// Reconnect the WAN, and again while the ISP keeps giving the same public IP.
     fn huawei_wan(&self, settings: &Settings, host: &str, old_ip: &str) -> Result<Done, Stop> {
         let mut best: Option<Done> = None;
         for round in 1..=MAX_ROUNDS {
@@ -711,20 +730,20 @@ impl App {
                     report
                 }
                 (Err(Stop::Error(why)), Some(earlier)) => {
-                    log!("round {round} failed: {why}"); // the internet works, so keep what the last round found
+                    log!("round {round} failed: {why}");
                     return Ok(earlier);
                 }
                 (Err(Stop::NeedLogin(why)), Some(earlier)) => {
-                    log!("round {round} needs login: {why}"); // keep the completed earlier round's history
+                    log!("round {round} needs login: {why}");
                     return Ok(earlier);
                 }
                 (Err(stop), _) => return Err(stop),
             };
             self.progress(Phase::WaitingIp, "รอเราเตอร์เชื่อมต่อและรับ Public IP ใหม่...");
-            let (trace, rebooted, after_info) = self.wait_after_wan(settings, host, old_ip)?;
+            let (trace, rebooted) = self.wait_after_wan(settings, host, old_ip)?;
             let same = !old_ip.is_empty() && trace.ip == old_ip;
+            let after_info = if same && !rebooted { self.ensure_wan_control_up() } else { None };
 
-            // A new address inside the ISP's network also proves that the WAN really was dialled again.
             let mut redialled = rebooted || (!old_ip.is_empty() && !same) || report.as_ref().is_some_and(|r| r.dropped);
             if same && !redialled {
                 let before = report.map(|r| r.ip_before);
@@ -733,7 +752,7 @@ impl App {
                 redialled |= after.is_some() && before != after;
             }
             let redialled = redialled || best.as_ref().is_some_and(|b| b.redialled == Some(true));
-            let done = Done { trace, rounds: round, redialled: Some(redialled) };
+            let done = Done { trace, rounds: round, redialled: Some(redialled), pending_wan_check: !same && !rebooted };
             if !same || rebooted || round == MAX_ROUNDS || self.is_closing() {
                 return Ok(done);
             }
@@ -762,33 +781,24 @@ impl App {
         result
     }
 
-    /// Wait for the internet; if it stays down, connect again, and finally reboot the router.
-    fn wait_after_wan(
-        &self,
-        settings: &Settings,
-        host: &str,
-        old_ip: &str,
-    ) -> Result<(Trace, bool, Option<WanInfo>), Stop> {
+    fn wait_after_wan(&self, settings: &Settings, host: &str, old_ip: &str) -> Result<(Trace, bool), Stop> {
         let timing = self.env.timing;
         if let Some(trace) = self.wait_online(old_ip, timing.wan_up, 3, false) {
-            let after_info = self.ensure_wan_control_up();
-            return Ok((trace, false, after_info));
+            return Ok((trace, false));
         }
         self.progress(Phase::WaitingIp, "เน็ตยังไม่กลับ กำลังสั่งต่อ WAN อีกครั้ง...");
         if !self.huawei.connect_wan() {
             log!("huawei: retry connect_wan did not confirm acceptance");
         }
         if let Some(trace) = self.wait_online(old_ip, timing.wan_retry, 3, false) {
-            let after_info = self.ensure_wan_control_up();
-            return Ok((trace, false, after_info));
+            return Ok((trace, false));
         }
         self.progress(Phase::WaitingIp, "เน็ตยังไม่กลับ กำลัง Reboot เราเตอร์เพื่อกู้การเชื่อมต่อ...");
         self.ask_huawei(settings, host, Mode::Reboot)?;
         let trace = self.wait_after_reboot(host, old_ip)?.ok_or_else(no_internet)?;
-        Ok((trace, true, None))
+        Ok((trace, true))
     }
 
-    /// Wait for the router to really go down, then for the internet.
     fn wait_after_reboot(&self, host: &str, old_ip: &str) -> Result<Option<Trace>, Stop> {
         let deadline = Instant::now() + self.env.timing.reboot_down;
         let mut misses = 0;
@@ -805,24 +815,42 @@ impl App {
         Ok(self.wait_online(old_ip, self.env.timing.reboot_up, 3, true))
     }
 
-    /// Poll until the internet answers with a new IP, or `patience` times with the old one.
+    // Overlap probes up to MAX_PROBES_IN_FLIGHT so a probe hung on a dead WAN does not stall detection.
     fn wait_online(&self, old_ip: &str, limit: Duration, patience: u32, stop_on_close: bool) -> Option<Trace> {
+        let poll = self.env.timing.poll;
         let deadline = Instant::now() + limit;
+        let (tx, rx) = mpsc::channel::<Trace>();
+        let mut next_probe = Instant::now() + poll;
+        let mut in_flight = 0usize;
         let mut same = 0;
-        while Instant::now() < deadline {
+        loop {
             if stop_on_close && self.is_closing() {
                 return None;
             }
-            thread::sleep(self.env.timing.poll);
-            let trace = (self.env.probe)(Duration::from_millis(2500));
-            if trace.ok() {
-                same += 1;
-                if trace.ip != old_ip || same >= patience {
-                    return Some(trace);
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if now >= next_probe {
+                if in_flight < MAX_PROBES_IN_FLIGHT {
+                    let (probe, tx) = (self.env.probe.clone(), tx.clone());
+                    thread::spawn(move || {
+                        let _ = tx.send(probe(PROBE_TIMEOUT));
+                    });
+                    in_flight += 1;
+                }
+                next_probe = now + poll;
+            }
+            if let Ok(trace) = rx.recv_timeout(next_probe.min(deadline).saturating_duration_since(Instant::now())) {
+                in_flight -= 1;
+                if trace.ok() {
+                    same += 1;
+                    if trace.ip != old_ip || same >= patience {
+                        return Some(trace);
+                    }
                 }
             }
         }
-        None
     }
 }
 

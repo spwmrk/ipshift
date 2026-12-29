@@ -54,6 +54,13 @@ fn route(app: &Arc<App>, method: &str, path: &str, input: &Map<String, Value>) -
             app.publish_warp(warp::set_connected(input.get("enable") == Some(&json!(true))))
         }
         ("POST", "/api/warp/mode") => app.publish_warp(warp::set_mode(text("mode"))),
+        ("POST", "/api/warp/install") => {
+            let res = warp::install();
+            if let Some(w) = res.get("warp").cloned() {
+                app.publish_warp(w);
+            }
+            res
+        }
         ("POST", "/api/open-url") => json!({ "ok": win::open_url(text("url")) }),
         _ => return None,
     })

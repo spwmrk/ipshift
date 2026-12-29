@@ -27,14 +27,11 @@ const WAN_ACTION: &str = "/html/bbsp/waninfo/set.cgi?x=InternetGatewayDevice.WAN
 
 const RETRIES: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(6);
-/// set.cgi on the WAN answers after about 5 s.
 const WAN_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub enum HuaweiError {
-    /// The router processed the login and refused it, which counts towards its lockout.
     LoginRefused,
-    /// An authenticated request proved that the router session is no longer valid.
     SessionExpired,
     Refused(String),
     Http(HttpError),
@@ -60,14 +57,11 @@ impl HuaweiError {
 
 type Result<T> = std::result::Result<T, HuaweiError>;
 
-/// Timing of the conversation with the router. Tests shorten it.
 #[derive(Debug, Clone, Copy)]
 pub struct Pace {
-    /// Measured on V5R022C00S181: about 1 in 5 back-to-back requests is dropped, none with a gap of 0.15 s or more.
+    /// V5R022C00S181 drops ~1 in 5 back-to-back requests unless spaced >= 150 ms.
     pub gap: Duration,
-    /// Time between "disconnect" and "connect".
     pub wan_off: Duration,
-    /// How long to look for the WAN to leave the Connected state.
     pub drop_check: Duration,
     pub keepalive: Duration,
 }
@@ -77,7 +71,7 @@ impl Default for Pace {
         Self {
             gap: Duration::from_millis(250),
             wan_off: Duration::from_millis(500),
-            drop_check: Duration::from_secs(3),
+            drop_check: Duration::from_secs(2),
             keepalive: Duration::from_secs(30),
         }
     }
@@ -104,7 +98,6 @@ impl Drop for ConnectGuard<'_> {
     }
 }
 
-/// One conversation with the router. Credentials only pass through `login` and are never stored.
 pub struct Client {
     pub host: String,
     pace: Pace,
@@ -131,7 +124,6 @@ impl Client {
         self.cookie.clear();
     }
 
-    /// One paced request. Only pass `retry` when sending it twice is harmless.
     fn request(
         &mut self,
         method: &str,
@@ -193,7 +185,6 @@ impl Client {
         self.request("GET", path, &[], "/", true, TIMEOUT)
     }
 
-    /// The failure counter and lock timer in the login page served at "/" (not at /login.asp).
     pub fn login_state(&mut self) -> Result<LoginState> {
         let resp = self.get("/")?;
         if resp.status != 200 {
@@ -278,7 +269,6 @@ impl Client {
         Ok(alive)
     }
 
-    /// The authoritative check: /index.asp answers 403 without a valid session.
     pub fn check_session(&mut self) -> Result<bool> {
         if !self.logged_in() {
             return Ok(false);
@@ -286,7 +276,7 @@ impl Client {
         self.verify_session()
     }
 
-    /// The poll that the router's own UI sends. An expired session also gets HTTP 200, so the body decides.
+    // Expired sessions still return HTTP 200, so the body ("1") decides.
     pub(crate) fn heartbeat(&mut self) -> Result<bool> {
         if !self.logged_in() {
             return Ok(false);
@@ -302,7 +292,6 @@ impl Client {
         }
     }
 
-    /// The `onttoken` hidden field that the page's own forms submit.
     fn page_token(&mut self, path: &str) -> Result<String> {
         let started = Instant::now();
         let resp = self.get(path)?;
@@ -351,13 +340,11 @@ impl Client {
         result
     }
 
-    /// Send connect or disconnect; returns the HTTP status. Repeating either one is harmless.
     fn set_wan(&mut self, connect: bool) -> Result<u16> {
         let token = self.page_token(WAN_PAGE)?;
         self.send_wan(connect, &token)
     }
 
-    /// Ask for the connection until the router accepts the command.
     pub(crate) fn connect_wan(&mut self) -> bool {
         for attempt in 0..5 {
             if attempt > 0 {
@@ -372,9 +359,8 @@ impl Client {
         false
     }
 
-    /// Drop the PPPoE session and dial again. Returns `(report, connected)`.
     pub(crate) fn reconnect_wan(&mut self) -> Result<(WanReport, bool)> {
-        let before = self.wan_info()?; // refuses to go on with an unexpected WAN layout
+        let before = self.wan_info()?;
         let token = self.page_token(WAN_PAGE)?;
         let mut guard = ConnectGuard { client: self, armed: true };
         match guard.client.send_wan(false, &token) {
@@ -383,7 +369,7 @@ impl Client {
                 guard.armed = false;
                 return Err(Refused(format!("เราเตอร์ไม่อนุญาตให้บัญชีนี้ตัดต่อ WAN (HTTP {status}) กรุณาใช้โหมด Reboot")));
             }
-            Err(Http(_)) => {} // it may have been obeyed, so go on and connect
+            Err(Http(_)) => {} // disconnect may still have taken effect; proceed to connect
             Err(err) => {
                 guard.armed = false;
                 return Err(err);
@@ -391,20 +377,17 @@ impl Client {
         }
         let dropped = guard.client.saw_wan_drop();
         thread::sleep(guard.client.pace.wan_off);
-        let connected = guard.finish(); // the caller checks that the internet really came back
+        let connected = guard.finish();
         log!("huawei: WAN was {} {}, seen dropping: {dropped}, connected: {connected}", before.status, before.ip);
         Ok((WanReport { ip_before: before.ip, dropped }, connected))
     }
 
-    /// Whether the router itself reports that the WAN left the Connected state.
-    /// Each poll is single-attempt and bounded by `drop_check` so a sluggish router cannot stall reconnect.
     fn saw_wan_drop(&mut self) -> bool {
         let started = Instant::now();
         let deadline = started + self.pace.drop_check;
         let mut dropped = false;
         let mut tried = false;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|r| !r.is_zero()) {
-            // Avoid sleeping past the deadline on subsequent polls when less than `pace.gap` remains.
             if tried && remaining <= self.pace.gap {
                 break;
             }
@@ -430,10 +413,7 @@ impl Client {
         dropped
     }
 
-    /// Press the home page's Reboot button.
-    ///
-    /// A dropped connection is ambiguous: the board may be going down or may have ignored the request. It is sent
-    /// again only while the router still answers with a live session. The caller verifies that it went offline.
+    // Retry on dropped connection only while the session is still alive; caller verifies offline state.
     pub(crate) fn reboot(&mut self) -> Result<()> {
         let mut token = self.page_token(HOME_PAGE)?;
         for attempt in 1..=RETRIES {

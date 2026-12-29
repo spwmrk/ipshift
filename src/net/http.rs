@@ -53,7 +53,6 @@ pub struct Url {
     pub https: bool,
     pub host: String,
     pub port: u16,
-    /// Path and query, always starting with "/".
     pub path: String,
 }
 
@@ -111,7 +110,6 @@ impl Url {
         self.https == other.https && self.host.eq_ignore_ascii_case(&other.host) && self.port == other.port
     }
 
-    /// Resolve a link found in a document at this address.
     pub fn join(&self, link: &str) -> String {
         let starts_http = link.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"));
         let starts_https = link.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
@@ -180,13 +178,11 @@ impl Response {
         self.header_all(name).next()
     }
 
-    /// The body as text, without the byte order mark this router puts in front of its pages.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(self.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.body)).into_owned()
     }
 }
 
-/// Send one request. Redirects are returned, not followed.
 pub fn send(req: &Request) -> Result<Response, HttpError> {
     if !is_valid_token(req.method) {
         return Err(HttpError::Other("HTTP method ไม่ถูกต้อง".into()));
@@ -398,7 +394,6 @@ impl<S: TimeoutStream> Reader<'_, S> {
         }
     }
 
-    /// Read more bytes; false at the end of the stream.
     fn fill(&mut self) -> Result<bool, HttpError> {
         let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
             return Err(HttpError::Timeout);
@@ -542,7 +537,6 @@ impl<S: TimeoutStream> Reader<'_, S> {
     }
 }
 
-/// application/x-www-form-urlencoded, with the same escaping as Python's urlencode.
 pub fn form_encode(fields: &[(&str, &str)]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let push_escaped = |out: &mut String, text: &str| {

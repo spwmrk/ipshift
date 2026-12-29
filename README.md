@@ -1,8 +1,8 @@
 # IPShift
 
-เครื่องมือขนาดเล็กบน Windows เขียนด้วย Rust (`eframe` / `egui`) สำหรับขอ Public IP ใหม่จาก ISP ด้วยการตัดต่อ PPPoE WAN บนเราเตอร์โดยไม่ต้องรีบูตเครื่อง ไม่ใช้ WebView2 และไม่เก็บข้อมูลส่งออกภายนอก
+เครื่องมือขนาดเล็กบน Windows เขียนด้วย Rust + Tauri v2 (`React` / `Tailwind CSS` / `Framer Motion`) สำหรับขอ Public IP ใหม่จาก ISP ด้วยการตัดต่อ PPPoE WAN บนเราเตอร์โดยไม่ต้องรีบูตเครื่อง และไม่เก็บข้อมูลส่งออกภายนอก
 
-พัฒนาและทดสอบหลักบน **Huawei HG8045X6-12 (AIS, firmware `V5R022C00S181`)** รองรับปุ่มลัด `Ctrl+Alt+I`, โหมดสว่าง/มืด, ประวัติการเปลี่ยน IP และสั่งเปิด/ปิด Cloudflare WARP (`warp-cli.exe`) เมื่อติดตั้งไว้ในเครื่อง
+พัฒนาและทดสอบหลักบน **Huawei HG8045X6-12 (AIS, firmware `V5R022C00S181`)** รองรับปุ่มลัด `Ctrl+Alt+I`, โหมดสว่าง/มืด, ประวัติการเปลี่ยน IP และควบคุม/ติดตั้ง Cloudflare WARP (`warp-cli.exe`) ได้จากในแอป
 
 หากต้องการปรับใช้หลักการกับเราเตอร์รุ่นอื่นหรือภาษาอื่น ดูบันทึกแนวทางได้ที่ [`docs/router-guide.md`](docs/router-guide.md)
 
@@ -36,22 +36,23 @@
 
 ## วิธี Build และรันทดสอบ
 
-ต้องใช้ Windows 10/11 และ Rust stable (MSVC toolchain, edition 2024)
+ต้องใช้ Windows 10/11, Node.js 22+ และ Rust stable (MSVC toolchain, edition 2024)
 
 ```powershell
-# รันเทสต์ทั้งหมดแล้วสร้าง dist\IPShift.exe พร้อม SHA-256
+# build frontend, รันเทสต์ทั้งหมด แล้วสร้าง dist\IPShift.exe พร้อม SHA-256
 powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ```
 
-หรือรันคำสั่ง Cargo แยกตามต้องการ:
+หรือรันแยกทีละขั้น:
 
 ```powershell
+npm --prefix ui ci
+npm --prefix ui run build
 cargo fmt --check
 cargo check --no-default-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
 cargo build --release
-cargo build --release --features wgpu-backend
 ```
 
 เครื่องมือเสริมใน `examples/`:
@@ -66,23 +67,23 @@ cargo run --example router_check              # ตรวจการล็อ�
 ```text
 .
 ├── assets/icon.ico
+├── capabilities/default.json   # Tauri v2 window/IPC permissions
 ├── docs/router-guide.md        # แนวทางสำรวจและปรับใช้กับเราเตอร์รุ่นอื่น (ไม่ผูกภาษา)
 ├── examples/                   # bench_captcha, router_check
 ├── scripts/build.ps1           # build dist\IPShift.exe
+├── tauri.conf.json             # Tauri v2 app/window configuration
 ├── src/
-│   ├── main.rs                 # entry point หน้าต่างโปรแกรม (420×680)
+│   ├── main.rs                 # Tauri v2 host (Mica/Acrylic, IPC commands, safe shutdown)
 │   ├── lib.rs                  # crate root และ slicing-by-4 CRC-32
-│   ├── app.rs                  # state machine หลัก, recovery, safe shutdown
+│   ├── app.rs                  # state machine หลัก, pre-login, recovery, safe shutdown
 │   ├── api.rs                  # JSON command router สำหรับ integration tests
 │   ├── router.rs               # RouterSession trait และ type กลาง
 │   ├── drivers/
 │   │   ├── huawei/             # client, parser, 1-bpp BMP decoder, session keep-alive
 │   │   └── zte.rs              # ZTE F6107A driver
 │   ├── net/                    # HTTP/1.1 client, Cloudflare trace, UPnP, fallback, WARP CLI
-│   ├── platform/               # Windows DPAPI/autostart/route, hotkey, SQLite storage, log
-│   └── ui/
-│       ├── views/              # home, settings, history, captcha
-│       └── ...                 # bridge, state, theme, widgets, icons, i18n
+│   └── platform/               # Windows DPAPI/autostart/route, hotkey, SQLite storage, log
+├── ui/                         # React + TypeScript + Tailwind CSS + Framer Motion frontend
 └── tests/                      # offline mock router และ storage tests
 ```
 

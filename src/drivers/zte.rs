@@ -110,7 +110,6 @@ impl Client {
         Ok(self.send("POST", path, &form_encode(form), None)?.text())
     }
 
-    /// The same as dataPost() in the router's JavaScript: append the token and sign the body in a Check header.
     fn signed_post(&mut self, path: &str, data: &str) -> Result<String> {
         let body = format!("{data}&_sessionTOKEN={}", self.token);
         let check = match &self.public_key {
@@ -180,9 +179,8 @@ impl Client {
         Ok(())
     }
 
-    /// Take over the token, key and signing flag that the page carries for its own requests.
     fn read_security(&mut self, html: &str) {
-        // The outer page sets _sessionTmpToken and the embedded one overwrites it, so the last one counts.
+        // Embedded page overwrites _sessionTmpToken, so the last match wins.
         let last = |pattern: &str| {
             let found = Regex::new(pattern).ok()?.captures_iter(html).last()?;
             Some(unescape_hex(&found[1]))
@@ -260,7 +258,6 @@ fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Decode the \xNN escapes that the router uses for its token.
 fn unescape_hex(text: &str) -> String {
     let mut parts = text.split("\\x");
     let mut out = parts.next().unwrap_or("").to_owned();
@@ -276,14 +273,12 @@ fn unescape_hex(text: &str) -> String {
     out
 }
 
-/// RSA public key. PKCS#1 v1.5 is what the router's JSEncrypt uses; it carries only a digest here.
 struct PublicKey {
     n: BigUint,
     e: BigUint,
 }
 
 impl PublicKey {
-    /// Parse the base64 body of a PEM SubjectPublicKeyInfo.
     fn parse(base64: &str) -> Option<Self> {
         let base64: String = base64.chars().filter(|c| !c.is_whitespace()).collect();
         let der = STANDARD.decode(base64).ok()?;
@@ -316,7 +311,6 @@ impl PublicKey {
     }
 }
 
-/// Split one DER element with the expected tag into (its content, what follows it).
 fn der_value(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (&found, rest) = data.split_first()?;
     let (&first, mut rest) = rest.split_first()?;
@@ -334,7 +328,6 @@ fn der_value(data: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
 
 pub struct Session {
     client: Mutex<Option<Client>>,
-    /// Readable while a long operation holds `client`.
     current: Mutex<Option<(String, Arc<AtomicBool>)>>,
     _stop: Sender<()>,
 }

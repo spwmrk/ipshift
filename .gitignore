@@ -1,5 +1,8 @@
 /target
 /dist
+/gen/schemas
+/ui/node_modules
+/ui/dist
 *.pdb
 *.log
 *.db

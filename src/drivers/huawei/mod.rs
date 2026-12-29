@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -50,6 +51,7 @@ pub struct Session {
     auto_blocked: AtomicBool,
     /// Incremented whenever automatic login is reset, preventing a stale refusal from re-blocking new credentials.
     auto_gen: AtomicU64,
+    logged_in_at: Mutex<Option<Instant>>,
     _stop: Mutex<Option<Sender<()>>>,
 }
 
@@ -63,6 +65,7 @@ impl Session {
             auto_state: Mutex::default(),
             auto_blocked: AtomicBool::new(false),
             auto_gen: AtomicU64::new(0),
+            logged_in_at: Mutex::default(),
             _stop: Mutex::new(Some(stop)),
         });
         let weak = Arc::downgrade(&session);
@@ -78,15 +81,13 @@ impl Session {
         session
     }
 
-    /// Signal the keep-alive thread to exit immediately. Safe to call more than once.
     pub fn stop(&self) {
         let _ = lock(&self._stop).take();
     }
 
-    /// Send the heartbeat; true when it shows that the session has ended.
     pub fn expired(&self) -> bool {
         let mut inner = lock(&self.inner);
-        inner.client.as_mut().filter(|c| c.logged_in()).is_some_and(|client| matches!(client.heartbeat(), Ok(false))) // on a network hiccup keep the session
+        inner.client.as_mut().filter(|c| c.logged_in()).is_some_and(|client| matches!(client.heartbeat(), Ok(false)))
     }
 
     fn client<'a>(&self, inner: &'a mut MutexGuard<Inner>, host: &str) -> &'a mut Client {
@@ -105,7 +106,6 @@ impl Session {
         })
     }
 
-    /// A fresh captcha image, unless one more failed login would lock the router.
     fn fetch_captcha(&self, inner: &mut MutexGuard<Inner>, host: &str) -> Result<Vec<u8>, HuaweiError> {
         inner.captcha_ready = false;
         let client = self.client(inner, host);
@@ -131,17 +131,20 @@ impl Session {
     ) -> Result<(), HuaweiError> {
         let client = self.client(inner, host);
         client.login(user, pass, code)?;
+        *lock(&self.logged_in_at) = Some(Instant::now());
         self.reset_auto_login();
         log!("huawei: logged in");
         Ok(())
     }
 
-    /// Whether automatic login is currently paused after a refusal from the router.
+    pub fn session_age(&self) -> Option<Duration> {
+        lock(&self.logged_in_at).map(|at| at.elapsed())
+    }
+
     pub fn auto_blocked(&self) -> bool {
         self.auto_blocked.load(SeqCst)
     }
 
-    /// Allow the automatic login again, after the user changed the saved account.
     pub fn reset_auto_login(&self) {
         let _guard = lock(&self.auto_state);
         self.auto_gen.fetch_add(1, SeqCst);
@@ -158,13 +161,11 @@ impl Session {
         }
     }
 
-    /// Log in with the saved account, reading the captcha. The error says why the user has to do it.
     pub fn auto_login(&self, host: &str, user: &str, pass: &str) -> Result<(), String> {
         if user.is_empty() || pass.is_empty() {
             return Err("ยังไม่ได้บันทึกบัญชีเราเตอร์ในตั้งค่า".into());
         }
         let mut inner = lock(&self.inner);
-        // Resolve the client first so switching to a genuinely different host clears any prior host's block.
         self.client(&mut inner, host);
         if self.auto_blocked.load(SeqCst) {
             return Err("หยุดล็อกอินอัตโนมัติไว้ เพราะเราเตอร์ไม่รับรหัสครั้งก่อน \
@@ -194,7 +195,6 @@ impl Session {
         Err(reason)
     }
 
-    /// Recovery: ask for the WAN connection again.
     pub fn connect_wan(&self) -> bool {
         lock(&self.inner).client.as_mut().is_some_and(Client::connect_wan)
     }
@@ -207,7 +207,6 @@ impl Session {
         self.wan_info().map(|wan| wan.ip)
     }
 
-    /// Typed session status without blocking on `inner`.
     pub fn status_typed(&self, host: &str) -> RouterStatus {
         let current = lock(&self.current);
         let cleaned = clean_host(host);

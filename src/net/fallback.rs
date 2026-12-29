@@ -11,7 +11,6 @@ use crate::platform::windows as win;
 
 const AGENT: (&str, &str) = ("User-Agent", "IPShift/2.0");
 
-/// Send the user's own HTTP request to the router.
 pub fn custom_http(url: &str, method: &str, user: &str, password: &str) -> Result<(), String> {
     if Url::parse(url).is_none() {
         return Err("กรุณาระบุ URL ของเราเตอร์ให้ถูกต้อง (http:// หรือ https://)".into());

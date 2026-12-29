@@ -129,7 +129,7 @@ impl TestApp {
         });
         env.hotkey = false;
         env.reachable = Box::new(move |_| reachable());
-        env.probe = Box::new(move |_| {
+        env.probe = Arc::new(move |_| {
             probe().map_or_else(
                 || Trace { error: "offline".into(), ..Trace::default() },
                 |ip| Trace { ip, loc: "TH".into(), colo: "BKK".into(), latency_ms: 3, ..Trace::default() },
@@ -165,6 +165,12 @@ impl TestApp {
             let phase = data["phase"].as_str().unwrap_or("");
             if event == "progress" && ["done", "error", "zte_auth_required", "upnp_missing"].contains(&phase) {
                 assert_eq!(data["changing"], false);
+                // Wait for post-result Huawei WAN check before returning to the test.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while self.app.is_changing() {
+                    assert!(std::time::Instant::now() < deadline, "the change must release the run");
+                    thread::sleep(Duration::from_millis(5));
+                }
                 return data;
             }
         }

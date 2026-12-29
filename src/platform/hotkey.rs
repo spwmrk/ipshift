@@ -19,7 +19,6 @@ const HOTKEY_ID: i32 = 1;
 const WM_UPDATE: u32 = WM_APP + 1;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Parse text like "Ctrl+Alt+I" or "Ctrl+Shift+F9" into (modifiers, virtual key).
 pub fn parse(text: &str) -> Result<(u32, u32), String> {
     let (mut mods, mut key) = (MOD_NOREPEAT, None);
     for part in text.split('+').map(|p| p.trim().to_ascii_uppercase()).filter(|p| !p.is_empty()) {
@@ -86,7 +85,6 @@ impl Hotkeys {
         (Self { thread_id, next_seq: AtomicU64::new(1), requests: req_tx, outcome: Mutex::new(res_rx), thread }, first)
     }
 
-    /// Switch to another hotkey. An invalid text changes nothing.
     pub fn update(&self, hotkey: &str) -> Outcome {
         parse(hotkey)?;
         if self.thread_id == 0 {

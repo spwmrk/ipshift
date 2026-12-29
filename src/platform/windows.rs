@@ -12,7 +12,8 @@ use std::{slice, thread};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, GetLastError, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, GetLastError,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpForwardTable, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE};
 use windows_sys::Win32::Security::Cryptography::{
@@ -22,8 +23,10 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MB_ICONERROR, MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
 };
@@ -41,9 +44,6 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-// ---------------------------------------------------------------- secrets
-
-/// Encrypt with Windows DPAPI for the current user. Same storage format as the Python version.
 pub fn encrypt_secret(plain: &str) -> Result<String, String> {
     if plain.is_empty() {
         return Ok(String::new());
@@ -52,7 +52,7 @@ pub fn encrypt_secret(plain: &str) -> Result<String, String> {
     Ok(format!("{DPAPI_PREFIX}{}", STANDARD.encode(out)))
 }
 
-/// Decrypt a stored secret; empty when it cannot be read. Text without the prefix is an old plaintext value.
+// Values without DPAPI_PREFIX are treated as legacy plaintext.
 pub fn decrypt_secret(stored: &str) -> String {
     let Some(data) = stored.strip_prefix(DPAPI_PREFIX) else { return stored.to_owned() };
     let Ok(raw) = STANDARD.decode(data) else {
@@ -94,13 +94,10 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
-// ---------------------------------------------------------------- auto-start
-
 fn launch_command() -> String {
     std::env::current_exe().map(|exe| format!("\"{}\"", exe.display())).unwrap_or_default()
 }
 
-/// Whether Windows starts this very executable at sign-in (another copy's entry does not count).
 pub fn autostart_enabled() -> bool {
     read_run_value().is_some_and(|value| value.eq_ignore_ascii_case(&launch_command()))
 }
@@ -146,13 +143,10 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------- system
-
 pub fn last_error() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
-/// Local time as "YYYY-MM-DD HH:MM:SS".
 pub fn local_time() -> String {
     // SAFETY: an all-zero SYSTEMTIME is valid and the call only fills it in.
     let t = unsafe {
@@ -163,7 +157,6 @@ pub fn local_time() -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-/// The IPv4 default gateway with the lowest metric.
 pub fn default_gateway() -> String {
     routed_gateway().unwrap_or_else(|| "192.168.1.1".to_owned())
 }
@@ -230,7 +223,6 @@ fn is_safe_http_url(url: &str) -> bool {
     parsed.port != 0 && !parsed.host.is_empty()
 }
 
-/// Open a web page in the default browser.
 pub fn open_url(url: &str) -> bool {
     if !is_safe_http_url(url) {
         return false;
@@ -239,7 +231,6 @@ pub fn open_url(url: &str) -> bool {
     unsafe { ShellExecuteW(null_mut(), w!("open"), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
 }
 
-/// True for the first process that claims `name`. The claim lasts until the process ends.
 pub fn claim_single_instance(name: &str) -> bool {
     // SAFETY: the name is NUL-terminated. When this process wins the claim, the handle is kept open on purpose.
     unsafe {
@@ -272,7 +263,57 @@ pub fn error_box(title: &str, text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide(title).as_ptr(), MB_ICONERROR) };
 }
 
-/// Run a console program without a window. Returns its exit code and its combined output.
+pub enum ElevatedError {
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+pub fn run_elevated(program: &Path, args: &str, timeout: Duration) -> Result<u32, ElevatedError> {
+    let file_w = wide(&program.to_string_lossy());
+    let params_w = wide(args);
+    // SAFETY: an all-zero `SHELLEXECUTEINFOW` is valid before setting `cbSize` and fields below.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = w!("runas");
+    info.lpFile = file_w.as_ptr();
+    info.lpParameters = params_w.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // SAFETY: `file_w`, `params_w`, and `info` outlive the call; `cbSize` matches `SHELLEXECUTEINFOW`.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        // SAFETY: reads thread-local Win32 error set by `ShellExecuteExW`.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err(ElevatedError::Cancelled);
+        }
+        return Err(ElevatedError::Failed(std::io::Error::from_raw_os_error(err as i32).to_string()));
+    }
+    if info.hProcess.is_null() {
+        return Ok(0);
+    }
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+    // SAFETY: `info.hProcess` is a valid handle returned by `ShellExecuteExW` and is closed exactly once below.
+    unsafe {
+        let waited = WaitForSingleObject(info.hProcess, wait_ms);
+        let out = if waited == WAIT_OBJECT_0 {
+            let mut code = 0u32;
+            if GetExitCodeProcess(info.hProcess, &mut code) != 0 {
+                Ok(code)
+            } else {
+                Err(ElevatedError::Failed(last_error().to_string()))
+            }
+        } else if waited == WAIT_TIMEOUT {
+            Err(ElevatedError::TimedOut)
+        } else {
+            Err(ElevatedError::Failed(last_error().to_string()))
+        };
+        CloseHandle(info.hProcess);
+        out
+    }
+}
+
 pub fn run(program: &Path, args: &[&str], timeout: Duration) -> Result<(i32, String), String> {
     let mut child = Command::new(program)
         .args(args)
